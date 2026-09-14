@@ -17,8 +17,6 @@ class NetworkService {
   static async getAccessToken() {
     const url = `${BASE_URL}/identity/auth/access-token`;
 
-    console.log(`[Network] Fetching access token from ${url} with API_KEY=${API_KEY}`);
-
     const response = await fetch(url, {
       method: "POST",
       headers: {
