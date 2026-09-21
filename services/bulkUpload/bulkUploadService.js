@@ -21,6 +21,35 @@ function chunk(arr, size) {
 }
 
 /**
+ * Runs bulkCreate inside a try/catch that dumps the failing rows and the
+ * full Sequelize validation detail (field path, validator, offending value)
+ * before rethrowing. Debug aid — "Validation error" alone hides which field
+ * or unique constraint actually failed.
+ */
+async function bulkCreateWithDebug(label, model, rows, options) {
+  if (!rows.length) return [];
+  Logger.info(`[BulkUpload] ${label} rows: ${JSON.stringify(rows)}`);
+  try {
+    return await model.bulkCreate(rows, options);
+  } catch (err) {
+    Logger.error(`[BulkUpload] ${label}.bulkCreate FAILED on rows: ${JSON.stringify(rows)}`);
+    Logger.error(`[BulkUpload] ${label} error name: ${err.name}, message: ${err.message}`);
+    if (err.errors && err.errors.length) {
+      err.errors.forEach((e) => {
+        Logger.error(
+          `[BulkUpload]   validation: path=${e.path} validator=${e.validatorKey || e.type || "n/a"} ` +
+            `message="${e.message}" value=${JSON.stringify(e.value)}`,
+        );
+      });
+    }
+    if (err.parent) {
+      Logger.error(`[BulkUpload]   SQL: ${err.parent.sqlMessage || err.parent.message}`);
+    }
+    throw err;
+  }
+}
+
+/**
  * Generate a URL-friendly slug from a title.
  */
 function makeSlug(title) {
@@ -200,23 +229,30 @@ async function processUpload(hierarchy) {
       }
     }
 
-    // Batch-fetch existing models by (product_id, title) pairs
-    const productIdTitlePairs = allModelRowsRaw.map((r) => ({ product_id: r.product_id, title: r.title }));
+    // Batch-fetch existing models by (product_id, title) OR (product_id, code)
+    // code is a per-product unique business key — without matching on it, a
+    // re-upload that renames a model's title (same code) would be treated as a
+    // fresh create and hit the product_model_unique_product_code_not_deleted
+    // constraint. Matching by code turns that rename into an in-place update.
     const uniqueProductIds = [...new Set(allModelRowsRaw.map((r) => r.product_id))];
     const uniqueModelTitles = [...new Set(allModelRowsRaw.map((r) => r.title))];
+    const uniqueModelCodes = [...new Set(allModelRowsRaw.map((r) => r.code).filter(Boolean))];
 
     const existingModels = await ProductModels.findAll({
-      attributes: ["id", "product_id", "title", "slug"],
+      attributes: ["id", "product_id", "title", "slug", "code"],
       where: {
         product_id: { [Op.in]: uniqueProductIds },
-        title: { [Op.in]: uniqueModelTitles },
+        [Op.or]: [{ title: { [Op.in]: uniqueModelTitles } }, { code: { [Op.in]: uniqueModelCodes } }],
         deletedAt: null,
       },
       paranoid: false,
       transaction: t,
     });
-    // Narrow key: "productId:title"
-    const existingModelMap = new Map(existingModels.map((m) => [`${m.product_id}:${m.title}`, m]));
+    // Narrow keys: "productId:title" takes precedence, "productId:code" is the fallback
+    const existingModelTitleMap = new Map(existingModels.map((m) => [`${m.product_id}:${m.title}`, m]));
+    const existingModelCodeMap = new Map(
+      existingModels.filter((m) => m.code).map((m) => [`${m.product_id}:${m.code}`, m]),
+    );
 
     const modelsToCreate = [];
     const modelsToCreateMeta = [];
@@ -224,9 +260,12 @@ async function processUpload(hierarchy) {
     const modelsToUpdateMeta = [];
 
     allModelRowsRaw.forEach((row, i) => {
-      const key = `${row.product_id}:${row.title}`;
-      if (existingModelMap.has(key)) {
-        modelsToUpdate.push({ row, existing: existingModelMap.get(key) });
+      const titleKey = `${row.product_id}:${row.title}`;
+      const codeKey = row.code ? `${row.product_id}:${row.code}` : null;
+      const existing =
+        existingModelTitleMap.get(titleKey) || (codeKey ? existingModelCodeMap.get(codeKey) : null) || null;
+      if (existing) {
+        modelsToUpdate.push({ row, existing });
         modelsToUpdateMeta.push(modelMeta[i]);
       } else {
         modelsToCreate.push(row);
@@ -243,7 +282,7 @@ async function processUpload(hierarchy) {
       Logger.info(`[BulkUpload] Creating ${newModelRows.length} product_model rows`);
       const insertedModels = [];
       for (const batchRows of chunk(newModelRows, BATCH_SIZE)) {
-        const result = await ProductModels.bulkCreate(batchRows, { transaction: t, returning: true });
+        const result = await bulkCreateWithDebug("ProductModels", ProductModels, batchRows, { transaction: t, returning: true });
         insertedModels.push(...result);
       }
       insertedModels.forEach((m, idx) => {
@@ -349,7 +388,7 @@ async function processUpload(hierarchy) {
     if (variantsToCreate.length > 0) {
       Logger.info(`[BulkUpload] Creating ${variantsToCreate.length} product_variant rows`);
       for (const batchRows of chunk(variantsToCreate, BATCH_SIZE)) {
-        const result = await ProductVariants.bulkCreate(batchRows, { transaction: t, returning: true });
+        const result = await bulkCreateWithDebug("ProductVariants", ProductVariants, batchRows, { transaction: t, returning: true });
         insertedVariants.push(...result);
       }
     }

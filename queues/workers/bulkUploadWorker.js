@@ -104,6 +104,18 @@ const startBulkUploadWorker = () => {
     Logger.error(
       `[BulkUploadWorker] Job ${job?.id} (${job?.name}) failed [attempt ${job?.attemptsMade}/${job?.opts?.attempts}]: ${err.message}`
     );
+    Logger.error(`[BulkUploadWorker] error name: ${err?.name}, message: ${err?.message}`);
+    if (err?.errors?.length) {
+      err.errors.forEach((e) => {
+        Logger.error(
+          `[BulkUploadWorker]   validation: path=${e.path} validator=${e.validatorKey || e.type || "n/a"} ` +
+            `message="${e.message}" value=${JSON.stringify(e.value)} parent=${e.parent?.message || null}`
+        );
+      });
+    }
+    if (err?.parent?.message) {
+      Logger.error(`[BulkUploadWorker]   SQL: ${err.parent.message}`);
+    }
   });
 
   worker.on("error", (err) => {
